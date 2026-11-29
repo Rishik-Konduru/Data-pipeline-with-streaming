@@ -1,0 +1,80 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: "21"}
+      - run: pip install -r requirements-dev.txt
+      - run: ruff check .
+      - name: Fixtures match their generator
+        run: |
+          python scripts/make_fixtures.py --out /tmp/fixtures
+          diff -r -q /tmp/fixtures tests/fixtures/gtfs
+      - name: Dashboards match their generator
+        run: |
+          mkdir -p /tmp/dashboards && python scripts/build_dashboards.py /tmp/dashboards
+          diff -r -q /tmp/dashboards grafana/dashboards
+      - run: pytest -q
+
+  # Producer -> Redpanda -> Spark -> Great Expectations -> Postgres, on the host against real brokers.
+  integration:
+    needs: unit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: "21"}
+      - uses: actions/cache@v4
+        with:
+          path: ~/.ivy2.5.2
+          key: ivy-${{ hashFiles('mta_stream/config.py') }}
+      - run: docker compose up -d --wait redpanda postgres
+      - run: pip install -r requirements-dev.txt
+      - run: pytest -q -m integration
+      - if: failure()
+        run: docker compose logs
+
+  # The whole stack in Docker, replaying fixtures, checked through Grafana's own query API.
+  stack:
+    needs: unit
+    runs-on: ubuntu-latest
+    env:
+      PRODUCER_ARGS: --replay tests/fixtures/gtfs --backfill --loop
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose config -q
+      - run: docker compose build
+      - run: docker compose up -d --wait --wait-timeout 180
+      - run: python3 scripts/smoke_test.py --timeout 300
+      - name: Spark resumes from its checkpoints after a restart, without reprocessing
+        run: |
+          batches() { docker compose exec -T postgres psql -U mta -tAc "select count(*) from monitoring.batch_metrics where rows_in > 0"; }
+          docker compose stop producer
+          sleep 30  # let the last micro-batches drain
+          before=$(batches)
+          docker compose restart stream
+          sleep 60
+          after=$(batches)
+          echo "non-empty batches before=$before after=$after"
+          test "$before" -gt 0 && test "$before" = "$after"
+      - if: failure()
+        run: docker compose logs --tail 200
+      - if: always()
+        run: docker compose down -v

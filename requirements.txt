@@ -1,0 +1,10 @@
+pyspark==4.0.1
+pyarrow>=17
+pandas>=2.2,<4
+great_expectations>=1.5,<2
+gtfs-realtime-bindings>=1.0
+protobuf>=4.25
+confluent-kafka>=2.6
+psycopg[binary]>=3.2
+requests>=2.32
+prometheus-client>=0.21

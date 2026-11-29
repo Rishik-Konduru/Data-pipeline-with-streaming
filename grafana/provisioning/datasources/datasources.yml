@@ -1,0 +1,14 @@
+apiVersion: 1
+datasources:
+  - name: MTA warehouse
+    uid: mta-pg
+    type: grafana-postgresql-datasource
+    url: postgres:5432
+    user: grafana_ro
+    secureJsonData: {password: grafana_ro}
+    jsonData: {database: mta, sslmode: disable, postgresVersion: 1600, timescaledb: false}
+    isDefault: true
+  - name: Prometheus
+    uid: prom
+    type: prometheus
+    url: http://prometheus:9090

@@ -1,0 +1,93 @@
+# docker compose up -d --build
+#   Grafana          http://localhost:3000   (dashboards: "MTA subway live", "MTA pipeline health")
+#   Redpanda Console http://localhost:8080
+#   Prometheus       http://localhost:9090
+#   Postgres         localhost:5433  mta/mta
+#
+# The producer polls the live MTA feeds. For offline use, replay the recorded fixtures:
+#   PRODUCER_ARGS="--replay tests/fixtures/gtfs --backfill --loop" docker compose up -d --build
+
+x-app: &app
+  build: .
+  image: mta-streaming:latest
+  restart: unless-stopped
+  environment:
+    KAFKA_BOOTSTRAP: redpanda:9092
+    DATABASE_URL: postgresql://mta:mta@postgres:5432/mta
+    CHECKPOINT_DIR: /checkpoints
+
+services:
+  redpanda:
+    image: redpandadata/redpanda:v24.2.7
+    command:
+      - redpanda start
+      - --mode dev-container
+      - --smp 1
+      - --kafka-addr internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr internal://redpanda:9092,external://localhost:19092
+    ports: ["19092:19092", "9644:9644"]
+    volumes: [redpanda:/var/lib/redpanda/data]
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -E 'Healthy:.+true'"]
+      interval: 5s
+      retries: 20
+
+  console:
+    image: redpandadata/console:v2.7.2
+    environment:
+      KAFKA_BROKERS: redpanda:9092
+    ports: ["8080:8080"]
+    depends_on:
+      redpanda: {condition: service_healthy}
+
+  postgres:
+    image: postgres:16
+    environment: {POSTGRES_USER: mta, POSTGRES_PASSWORD: mta, POSTGRES_DB: mta}
+    ports: ["5433:5432"]
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./sql:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mta"]
+      interval: 5s
+      retries: 10
+
+  producer:
+    <<: *app
+    command: mta_stream.producer ${PRODUCER_ARGS:-}
+    ports: ["8000:8000"]  # Prometheus metrics
+    depends_on:
+      redpanda: {condition: service_healthy}
+
+  stream:
+    <<: *app
+    command: mta_stream.stream_job
+    volumes: [checkpoints:/checkpoints]
+    ports: ["4040:4040"]  # Spark UI, including the Structured Streaming tab
+    depends_on:
+      redpanda: {condition: service_healthy}
+      postgres: {condition: service_healthy}
+
+  prometheus:
+    image: prom/prometheus:v2.55.0
+    volumes: [./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro]
+    ports: ["9090:9090"]
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/mta_live.json
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports: ["3000:3000"]
+    depends_on:
+      postgres: {condition: service_healthy}
+
+volumes:
+  redpanda:
+  pgdata:
+  checkpoints:
